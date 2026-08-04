@@ -1,0 +1,803 @@
+---
+title: "Reflection on Trees with Group Project Data"
+subtitle: "Analytics Objective: Predicting High-Spending H&M Customers"
+author: "Gigi Brunel"
+date: today
+
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-expand: 1
+    toc-location: right-body
+    toc-title: "Contents"
+    number-sections: true
+
+    code-fold: true
+    code-summary: "Show R Code"
+    code-tools: true
+    code-overflow: wrap
+
+    theme: cosmo
+    highlight-style: github
+    df-print: paged
+    embed-resources: true
+
+execute:
+  echo: true
+  warning: false
+  message: false
+  freeze: true
+---
+
+```{r}
+#| label: setup
+#| echo: false
+
+library(tidymodels)
+library(tidyverse)
+library(rpart)
+library(rpart.plot)
+library(scales)
+library(knitr)
+
+tidymodels_prefer()
+
+set.seed(6540)
+```
+
+For our group project, my research objective is to determine whether customers with different Fashion News subscription statuses show different purchasing behavior. Since this assignment focuses on machine learning, I expanded that objective into a classification problem that predicts whether a customer is likely to become a high-spending customer.
+
+This is a supervised classification problem. The outcome variable is whether a customer becomes a high spender, while the predictors include Fashion News subscription status, age, club membership status, and previous purchasing behavior.
+
+### Type of Machine Learning
+
+This is a supervised-learning problem because the model is trained using customers whose future spending category is already known.
+
+It is a classification problem because the outcome has two categories:
+
+1.  `High Spender`
+2.  `Not High Spender`
+
+### Outcome and Features
+
+The outcome variable is `high_spender`, which shows whether a customer’s future spending is above the median future spending of customers represented in the modeling data.
+
+The proposed features are:
+
+- Fashion News subscription status
+- Age
+- H&M Club membership status
+- Number of prior transactions
+- Prior total spending
+- Average prior purchase price
+- Number of unique products previously purchased
+- Preferred sales channel
+- Days since the customer’s most recent prior purchase
+
+# Data Preparation
+
+This analysis uses three files from the H&M Personalized Fashion Recommendations dataset. The customer file has demographic information, the article file has product information, and the transaction file has purchase history. To make the analysis more manageable, I used the one-million-transaction sample created in my previous assignment.
+
+```{r}
+#| label: import-data
+
+customers <- read_csv(
+  "customers.csv",
+  show_col_types = FALSE
+)
+
+articles <- read_csv(
+  "articles.csv",
+  show_col_types = FALSE
+)
+
+transactions <- read_csv(
+  "transactions_sample.csv",
+  show_col_types = FALSE
+) |>
+  mutate(t_dat = as.Date(t_dat))
+```
+
+```{r}
+#| label: divide-time-periods
+
+
+feature_end_date <- as.Date("2020-06-30")
+outcome_start_date <- as.Date("2020-07-01")
+
+feature_transactions <- transactions |>
+  filter(t_dat <= feature_end_date)
+
+outcome_transactions <- transactions |>
+  filter(t_dat >= outcome_start_date)
+```
+
+## Customer-Level Feature Table
+
+```{r}
+#| label: create-features
+
+customer_features <- feature_transactions |>
+  group_by(customer_id) |>
+  summarise(
+    prior_transactions = n(),
+    prior_total_spend = sum(price, na.rm = TRUE),
+    prior_average_price = mean(price, na.rm = TRUE),
+    unique_products = n_distinct(article_id),
+    online_share = mean(sales_channel_id == 1, na.rm = TRUE),
+    most_recent_prior_purchase = max(t_dat, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    days_since_prior_purchase = as.numeric(
+      feature_end_date - most_recent_prior_purchase
+    )
+  )
+```
+
+## Future-Spending Outcome
+
+```{r}
+#| label: create-outcome
+
+future_spending <- outcome_transactions |>
+  group_by(customer_id) |>
+  summarise(
+    future_total_spend = sum(price, na.rm = TRUE),
+    future_transactions = n(),
+    .groups = "drop"
+  )
+```
+
+## Final Modeling Dataset
+
+```{r}
+#| label: modeling-data
+
+modeling_data <- customer_features |>
+  inner_join(
+    future_spending,
+    by = "customer_id"
+  ) |>
+  left_join(
+    customers |>
+      select(
+        customer_id,
+        age,
+        club_member_status,
+        fashion_news_frequency
+      ),
+    by = "customer_id"
+  ) |>
+  mutate(
+    club_member_status = replace_na(
+      club_member_status,
+      "Unknown"
+    ),
+    fashion_news_frequency = case_when(
+      fashion_news_frequency %in% c("NONE", "None") ~ "None",
+      fashion_news_frequency == "Regularly" ~ "Regularly",
+      fashion_news_frequency == "Monthly" ~ "Monthly",
+      TRUE ~ "Unknown"
+    )
+  )
+
+high_spend_cutoff <- median(
+  modeling_data$future_total_spend,
+  na.rm = TRUE
+)
+
+modeling_data <- modeling_data |>
+  mutate(
+    high_spender = if_else(
+      future_total_spend > high_spend_cutoff,
+      "High Spender",
+      "Not High Spender"
+    ),
+    high_spender = factor(
+      high_spender,
+      levels = c("High Spender", "Not High Spender")
+    ),
+    club_member_status = factor(club_member_status),
+    fashion_news_frequency = factor(fashion_news_frequency)
+  ) |>
+  select(
+    customer_id,
+    high_spender,
+    age,
+    club_member_status,
+    fashion_news_frequency,
+    prior_transactions,
+    prior_total_spend,
+    prior_average_price,
+    unique_products,
+    online_share,
+    days_since_prior_purchase
+  ) |>
+  drop_na(high_spender)
+```
+
+## Data Verification
+
+```{r}
+#| label: verify-modeling-data
+
+verification_table <- tibble(
+  Measure = c(
+    "Customers in Modeling Data",
+    "Feature Period Transactions",
+    "Outcome Period Transactions",
+    "High-Spending Cutoff"
+  ),
+  Value = c(
+    comma(nrow(modeling_data)),
+    comma(nrow(feature_transactions)),
+    comma(nrow(outcome_transactions)),
+    dollar(high_spend_cutoff)
+  )
+)
+
+kable(
+  verification_table,
+  caption = "Verification of the Customer-Level Modeling Dataset"
+)
+```
+
+```{r}
+#| label: outcome-distribution
+
+modeling_data |>
+  count(high_spender) |>
+  mutate(
+    percentage = percent(n / sum(n), accuracy = 0.1)
+  ) |>
+  kable(
+    caption = "Distribution of the Classification Outcome"
+  )
+```
+
+# Classification Tree
+
+I chose a classification tree because the outcome has two categories: High Spender and Not High Spender. This can also show which features have the best influence on predicting future high spenders.
+
+## Training and Test Split
+
+```{r}
+#| label: tree-data-split
+
+set.seed(6540)
+
+customer_split <- initial_split(
+  modeling_data,
+  prop = 0.80,
+  strata = high_spender
+)
+
+customer_train <- training(customer_split)
+customer_test <- testing(customer_split)
+
+split_summary <- tibble(
+  Dataset = c("Training Data", "Test Data"),
+  Customers = c(
+    nrow(customer_train),
+    nrow(customer_test)
+  ),
+  Percentage = scales::percent(
+    c(
+      nrow(customer_train),
+      nrow(customer_test)
+    ) / nrow(modeling_data),
+    accuracy = 0.1
+  )
+)
+
+knitr::kable(
+  split_summary,
+  caption = "Training and Test Data Split"
+)
+```
+
+The data was divided into an 80% training set and a 20% test set. Stratification was used to keep the proportion of high spenders and non-high spenders similar in both datasets.
+
+## Classification Recipe
+
+```{r}
+#| label: tree-recipe
+
+customer_recipe <- recipe(
+  high_spender ~
+    customer_id +
+    age +
+    club_member_status +
+    fashion_news_frequency +
+    prior_transactions +
+    prior_total_spend +
+    prior_average_price +
+    unique_products +
+    online_share +
+    days_since_prior_purchase,
+  data = customer_train
+) |>
+  update_role(
+    customer_id,
+    new_role = "ID"
+  ) |>
+  step_impute_median(
+    all_numeric_predictors()
+  ) |>
+  step_dummy(
+    all_nominal_predictors()
+  ) |>
+  step_zv(
+    all_predictors()
+  )
+```
+
+The recipe keeps `customer_id` as an identifier, replaces missing numeric values with the median, converts categorical predictors into dummy variables, and removes predictors with no variation.
+
+## Tree Model Specification
+
+```{r}
+#| label: tree-specification
+
+tree_spec <- decision_tree(
+  cost_complexity = 0.001,
+  tree_depth = 10,
+  min_n = 20
+) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+```
+
+I used the starting values from the classification-tree codebook. The cost-complexity value controls pruning, while the depth and minimum node size limit how large the tree can grow.
+
+## Tree Workflow and Model Fitting
+
+```{r}
+#| label: tree-workflow-fit
+
+tree_workflow <- workflow() |>
+  add_recipe(customer_recipe) |>
+  add_model(tree_spec)
+
+tree_fit <- fit(
+  tree_workflow,
+  data = customer_train
+)
+```
+
+## Tree Visualization
+
+```{r}
+#| label: fig-classification-tree
+#| fig-width: 12
+#| fig-height: 8
+
+tree_fit |>
+  extract_fit_engine() |>
+  rpart.plot(
+    type = 4,
+    extra = 104,
+    shadow.col = "gray",
+    nn = TRUE,
+    main = "Decision Tree for High-Spender Prediction"
+  )
+```
+
+The top splits show the features the tree found most useful for separating high spenders from non-high spenders. Each path is a set of customer characteristics that leads to a predicted spending category.
+
+## Test-Set Predictions
+
+```{r}
+#| label: tree-test-predictions
+
+tree_predictions <- augment(
+  tree_fit,
+  new_data = customer_test
+)
+
+```
+
+## Accuracy, Sensitivity, and Specificity
+
+```{r}
+#| label: tree-class-metrics
+
+tree_class_metrics <- tree_predictions |>
+  metric_set(
+    accuracy,
+    sens,
+    spec
+  )(
+    truth = high_spender,
+    estimate = .pred_class
+  )
+
+tree_class_metrics |>
+  mutate(
+    .estimate = scales::percent(
+      .estimate,
+      accuracy = 0.1
+    )
+  ) |>
+  select(
+    Metric = .metric,
+    Result = .estimate
+  ) |>
+  knitr::kable(
+    caption = "Classification Tree Performance on the Test Data"
+  )
+```
+
+## Confusion Matrix
+
+```{r}
+#| label: fig-tree-confusion
+
+conf_mat(
+  tree_predictions,
+  truth = high_spender,
+  estimate = .pred_class
+) |>
+  autoplot(
+    type = "heatmap"
+  )
+```
+
+## Interpretation
+
+The classification tree gives me a good starting point for predicting future high spenders. The model correctly classified 59.6% of customers overall. Like the other classification models, it performed better at identifying customers who were not high spenders than customers who eventually became high spenders. I will use these results as a baseline before testing.
+
+# Decision Tree Pruning
+
+To reduce overfitting, I tested several cost-complexity (`cp`) values and compared the models on both the training and test datasets.
+
+## Fit Trees Across Multiple Pruning Levels
+
+```{r}
+#| label: prune-function
+
+fit_tree_cp <- function(cp_val) {
+
+  spec <- decision_tree(
+    cost_complexity = cp_val
+  ) |>
+    set_engine("rpart") |>
+    set_mode("classification")
+
+  wf <- workflow() |>
+    add_recipe(customer_recipe) |>
+    add_model(spec)
+
+  fitted_tree <- fit(
+    wf,
+    data = customer_train
+  )
+
+  train_results <-
+    augment(
+      fitted_tree,
+      new_data = customer_train
+    ) |>
+    roc_auc(
+      truth = high_spender,
+      `.pred_High Spender`
+    ) |>
+    mutate(
+      cp = cp_val,
+      data = "Training"
+    )
+
+  test_results <-
+    augment(
+      fitted_tree,
+      new_data = customer_test
+    ) |>
+    roc_auc(
+      truth = high_spender,
+      `.pred_High Spender`
+    ) |>
+    mutate(
+      cp = cp_val,
+      data = "Test"
+    )
+
+  bind_rows(
+    train_results,
+    test_results
+  )
+}
+
+cp_values <- c(
+  0.0001,
+  0.001,
+  0.005,
+  0.01,
+  0.05,
+  0.10
+)
+
+overfit_results <-
+  purrr::map(
+    cp_values,
+    fit_tree_cp
+  ) |>
+  bind_rows()
+```
+
+## Train vs. Test AUC
+
+```{r}
+#| label: prune-table
+
+overfit_results |>
+  select(
+    cp,
+    data,
+    .estimate
+  ) |>
+  pivot_wider(
+    names_from = data,
+    values_from = .estimate
+  ) |>
+  mutate(
+    Gap = round(
+      Training - Test,
+      4
+    )
+  ) |>
+  knitr::kable(
+    caption = "Training and Test AUC Across Cost-Complexity Values"
+  )
+```
+
+## Results
+
+```{r}
+#| label: fig-pruning
+
+ggplot(
+  overfit_results,
+  aes(
+    x = log10(cp),
+    y = .estimate,
+    color = data,
+    group = data
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  labs(
+    title = "Decision Tree Pruning",
+    subtitle = "Training vs Test ROC AUC",
+    x = "log10(cost_complexity)",
+    y = "ROC AUC",
+    color = NULL
+  ) +
+  theme_minimal()
+```
+
+## Interpretation
+
+> The pruning results show that tree complexity affects how well the model performs on new customers. The highest test ROC AUC happened at a cost-complexity value of 0.001, making it the best balance between model complexity and prediction performance. At very small cost-complexity values, the tree became complex and performed better on the training data than on the test data, which means overfitting. Larger cost-complexity values produced simpler trees, but they also reduced predictive performance. I would choose 0.001 as the final pruning value because it had the highest test ROC AUC while still working well to new customers.
+
+## Leaf Nodes at the Best Cost-Complexity
+
+```{r}
+#| label: leaf-count
+
+best_tree_spec <- decision_tree( cost_complexity = 0.001 ) |> set_engine("rpart") |> set_mode("classification")
+
+best_tree_fit <- workflow() |> add_recipe(customer_recipe) |> add_model(best_tree_spec) |> fit(customer_train)
+
+best_tree_fit |> extract_fit_engine() |> purrr::pluck("frame") |> filter(var == "<leaf>") |> nrow()
+```
+
+## Interpretation
+
+> The final decision tree has 6 leaf nodes. A larger tree with hundreds of leaf nodes might memorize patterns that only exist in the training data instead of learning patterns for future customers. While a very complex tree could seem more accurate during training, it would probably perform worse when predicting new customers because it has overfit the data. A smaller pruned tree is easier to explain, it's more stable, and it's more likely to generalize well to future customer purchasing behavior.
+
+# 10-Fold Cross-Validation Comparison
+
+I compared three versions of the classification tree using the 10-fold cross-validation folds. The models are different in their cost-complexity values, so this comparison shows if a deeper or more strongly pruned tree improves performance.
+
+```{r}
+#| label: tree-cv-folds
+
+set.seed(6540)
+
+customer_folds <- vfold_cv(
+  customer_train,
+  v = 10,
+  strata = high_spender
+)
+```
+
+```{r}
+#| label: tree-cv-models
+
+deep_tree_spec <- decision_tree(
+  cost_complexity = 0.0001,
+  tree_depth = 10,
+  min_n = 20
+) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+
+starting_tree_spec <- decision_tree(
+  cost_complexity = 0.001,
+  tree_depth = 10,
+  min_n = 20
+) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+
+pruned_tree_spec <- decision_tree(
+  cost_complexity = 0.005,
+  tree_depth = 10,
+  min_n = 20
+) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+```
+
+```{r}
+#| label: tree-cross-validation
+
+evaluate_tree <- function(model_spec, model_name) {
+
+  model_workflow <- workflow() |>
+    add_recipe(customer_recipe) |>
+    add_model(model_spec)
+
+  fit_resamples(
+    model_workflow,
+    resamples = customer_folds,
+    metrics = metric_set(
+      accuracy,
+      roc_auc
+    ),
+    control = control_resamples(
+      save_pred = FALSE
+    )
+  ) |>
+    collect_metrics() |>
+    mutate(Model = model_name)
+}
+
+set.seed(6540)
+
+deep_tree_cv <- evaluate_tree(
+  deep_tree_spec,
+  "Deep Tree (cp = 0.0001)"
+)
+
+starting_tree_cv <- evaluate_tree(
+  starting_tree_spec,
+  "Starting Tree (cp = 0.001)"
+)
+
+pruned_tree_cv <- evaluate_tree(
+  pruned_tree_spec,
+  "Pruned Tree (cp = 0.005)"
+)
+
+tree_cv_results <- bind_rows(
+  deep_tree_cv,
+  starting_tree_cv,
+  pruned_tree_cv
+)
+```
+
+## Results
+
+```{r}
+#| label: tree-cv-table
+
+tree_cv_results |>
+  select(
+    Model,
+    Metric = .metric,
+    Mean = mean,
+    Standard_Error = std_err
+  ) |>
+  mutate(
+    Mean = round(Mean, 3),
+    Standard_Error = round(Standard_Error, 4)
+  ) |>
+  arrange(Metric, desc(Mean)) |>
+  knitr::kable(
+    caption = "Ten-Fold Cross-Validation Comparison of Decision Trees"
+  )
+```
+
+## ROC AUC
+
+```{r}
+#| label: fig-tree-cv
+
+tree_cv_results |>
+  filter(.metric == "roc_auc") |>
+  ggplot(
+    aes(
+      x = reorder(Model, mean),
+      y = mean
+    )
+  ) +
+  geom_col() +
+  geom_errorbar(
+    aes(
+      ymin = mean - std_err,
+      ymax = mean + std_err
+    ),
+    width = 0.20
+  ) +
+  coord_flip() +
+  labs(
+    title = "10-Fold Cross-Validated Tree Performance",
+    x = NULL,
+    y = "Mean ROC AUC"
+  ) +
+  theme_minimal()
+```
+
+## Interpretation
+
+The 10-fold cross-validation results showed that the three decision trees performed similarly, but there were some differences. The starting tree had the highest overall accuracy of 59.1%, and the deep tree gave the highest ROC AUC of 0.608. The more heavily pruned tree had the lowest ROC AUC, meaning that too much pruning reduced predictive performance. Although the deep tree slightly improved ROC AUC, the difference was small. I would still choose the starting tree because it achieved the best overall balance between accuracy, model complexity, and interpretability.
+
+# Feature Importance
+
+```{r}
+#| label: fig-feature-importance
+
+feature_importance <- best_tree_fit |>
+  extract_fit_engine() |>
+  purrr::pluck("variable.importance") |>
+  enframe(
+    name = "Feature",
+    value = "Importance"
+  ) |>
+  mutate(
+    Feature = recode(
+      Feature,
+      prior_total_spend = "Prior Total Spending",
+      prior_transactions = "Prior Transactions",
+      prior_average_price = "Average Prior Purchase Price",
+      unique_products = "Unique Products",
+      online_share = "Online Purchase Share",
+      days_since_prior_purchase = "Days Since Prior Purchase",
+      age = "Age"
+    )
+  ) |>
+  slice_max(
+    Importance,
+    n = 10
+  )
+
+ggplot(
+  feature_importance,
+  aes(
+    x = reorder(Feature, Importance),
+    y = Importance
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Feature Importance for the Pruned Decision Tree",
+    x = NULL,
+    y = "Importance"
+  ) +
+  theme_minimal()
+```
+
+## Interpretation
+
+> The feature importance chart shows that Prior Total spending was the most influential predictor in the decision tree by a lot. Prior Transactions and Unique Products were the next most important features, while variables such as Age and Days Since Prior Purchase contributed way less to the model. These results make sense because a customer's previous purchasing behavior should give much stronger information about future spending than demographic characteristics alone.
+
+# Appendix 
+
+GitHub Pages
+
+GitHub Repo
