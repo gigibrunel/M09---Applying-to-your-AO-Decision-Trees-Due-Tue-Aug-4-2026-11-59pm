@@ -1,5 +1,5 @@
 ---
-title: "Reflection on Trees with Group Project Data"
+title: "Reflection on Ensembles, Model Comparisons, and Interpretations with Group Project Data"
 subtitle: "Analytics Objective: Predicting High-Spending H&M Customers"
 author: "Gigi Brunel"
 date: today
@@ -12,12 +12,10 @@ format:
     toc-location: right-body
     toc-title: "Contents"
     number-sections: true
-
     code-fold: true
     code-summary: "Show R Code"
     code-tools: true
     code-overflow: wrap
-
     theme: cosmo
     highlight-style: github
     df-print: paged
@@ -40,6 +38,8 @@ library(rpart)
 library(rpart.plot)
 library(scales)
 library(knitr)
+library(glmnet)
+library(xgboost)
 
 tidymodels_prefer()
 
@@ -257,14 +257,12 @@ modeling_data |>
   )
 ```
 
-# Classification Tree
-
-I chose a classification tree because the outcome has two categories: High Spender and Not High Spender. This can also show which features have the best influence on predicting future high spenders.
+# Model Setup
 
 ## Training and Test Split
 
 ```{r}
-#| label: tree-data-split
+#| label: model-split
 
 set.seed(6540)
 
@@ -276,34 +274,14 @@ customer_split <- initial_split(
 
 customer_train <- training(customer_split)
 customer_test <- testing(customer_split)
-
-split_summary <- tibble(
-  Dataset = c("Training Data", "Test Data"),
-  Customers = c(
-    nrow(customer_train),
-    nrow(customer_test)
-  ),
-  Percentage = scales::percent(
-    c(
-      nrow(customer_train),
-      nrow(customer_test)
-    ) / nrow(modeling_data),
-    accuracy = 0.1
-  )
-)
-
-knitr::kable(
-  split_summary,
-  caption = "Training and Test Data Split"
-)
 ```
 
-The data was divided into an 80% training set and a 20% test set. Stratification was used to keep the proportion of high spenders and non-high spenders similar in both datasets.
+The data was split into 80% training data and 20% test data. Stratification was used so that the proportion of high spenders and non-high spenders stayed similar in both datasets.
 
 ## Classification Recipe
 
 ```{r}
-#| label: tree-recipe
+#| label: model-recipe
 
 customer_recipe <- recipe(
   high_spender ~
@@ -334,276 +312,12 @@ customer_recipe <- recipe(
   )
 ```
 
-The recipe keeps `customer_id` as an identifier, replaces missing numeric values with the median, converts categorical predictors into dummy variables, and removes predictors with no variation.
+The same recipe will be used across the models so that they are compared using the same predictors and preprocessing steps.
 
-## Tree Model Specification
-
-```{r}
-#| label: tree-specification
-
-tree_spec <- decision_tree(
-  cost_complexity = 0.001,
-  tree_depth = 10,
-  min_n = 20
-) |>
-  set_engine("rpart") |>
-  set_mode("classification")
-```
-
-I used the starting values from the classification-tree codebook. The cost-complexity value controls pruning, while the depth and minimum node size limit how large the tree can grow.
-
-## Tree Workflow and Model Fitting
+## 10-Fold Cross-Validation
 
 ```{r}
-#| label: tree-workflow-fit
-
-tree_workflow <- workflow() |>
-  add_recipe(customer_recipe) |>
-  add_model(tree_spec)
-
-tree_fit <- fit(
-  tree_workflow,
-  data = customer_train
-)
-```
-
-## Tree Visualization
-
-```{r}
-#| label: fig-classification-tree
-#| fig-width: 12
-#| fig-height: 8
-
-tree_fit |>
-  extract_fit_engine() |>
-  rpart.plot(
-    type = 4,
-    extra = 104,
-    shadow.col = "gray",
-    nn = TRUE,
-    main = "Decision Tree for High-Spender Prediction"
-  )
-```
-
-The top splits show the features the tree found most useful for separating high spenders from non-high spenders. Each path is a set of customer characteristics that leads to a predicted spending category.
-
-## Test-Set Predictions
-
-```{r}
-#| label: tree-test-predictions
-
-tree_predictions <- augment(
-  tree_fit,
-  new_data = customer_test
-)
-
-```
-
-## Accuracy, Sensitivity, and Specificity
-
-```{r}
-#| label: tree-class-metrics
-
-tree_class_metrics <- tree_predictions |>
-  metric_set(
-    accuracy,
-    sens,
-    spec
-  )(
-    truth = high_spender,
-    estimate = .pred_class
-  )
-
-tree_class_metrics |>
-  mutate(
-    .estimate = scales::percent(
-      .estimate,
-      accuracy = 0.1
-    )
-  ) |>
-  select(
-    Metric = .metric,
-    Result = .estimate
-  ) |>
-  knitr::kable(
-    caption = "Classification Tree Performance on the Test Data"
-  )
-```
-
-## Confusion Matrix
-
-```{r}
-#| label: fig-tree-confusion
-
-conf_mat(
-  tree_predictions,
-  truth = high_spender,
-  estimate = .pred_class
-) |>
-  autoplot(
-    type = "heatmap"
-  )
-```
-
-## Interpretation
-
-The classification tree gives me a good starting point for predicting future high spenders. The model correctly classified 59.6% of customers overall. Like the other classification models, it performed better at identifying customers who were not high spenders than customers who eventually became high spenders. I will use these results as a baseline before testing.
-
-# Decision Tree Pruning
-
-To reduce overfitting, I tested several cost-complexity (`cp`) values and compared the models on both the training and test datasets.
-
-## Fit Trees Across Multiple Pruning Levels
-
-```{r}
-#| label: prune-function
-
-fit_tree_cp <- function(cp_val) {
-
-  spec <- decision_tree(
-    cost_complexity = cp_val
-  ) |>
-    set_engine("rpart") |>
-    set_mode("classification")
-
-  wf <- workflow() |>
-    add_recipe(customer_recipe) |>
-    add_model(spec)
-
-  fitted_tree <- fit(
-    wf,
-    data = customer_train
-  )
-
-  train_results <-
-    augment(
-      fitted_tree,
-      new_data = customer_train
-    ) |>
-    roc_auc(
-      truth = high_spender,
-      `.pred_High Spender`
-    ) |>
-    mutate(
-      cp = cp_val,
-      data = "Training"
-    )
-
-  test_results <-
-    augment(
-      fitted_tree,
-      new_data = customer_test
-    ) |>
-    roc_auc(
-      truth = high_spender,
-      `.pred_High Spender`
-    ) |>
-    mutate(
-      cp = cp_val,
-      data = "Test"
-    )
-
-  bind_rows(
-    train_results,
-    test_results
-  )
-}
-
-cp_values <- c(
-  0.0001,
-  0.001,
-  0.005,
-  0.01,
-  0.05,
-  0.10
-)
-
-overfit_results <-
-  purrr::map(
-    cp_values,
-    fit_tree_cp
-  ) |>
-  bind_rows()
-```
-
-## Train vs. Test AUC
-
-```{r}
-#| label: prune-table
-
-overfit_results |>
-  select(
-    cp,
-    data,
-    .estimate
-  ) |>
-  pivot_wider(
-    names_from = data,
-    values_from = .estimate
-  ) |>
-  mutate(
-    Gap = round(
-      Training - Test,
-      4
-    )
-  ) |>
-  knitr::kable(
-    caption = "Training and Test AUC Across Cost-Complexity Values"
-  )
-```
-
-## Results
-
-```{r}
-#| label: fig-pruning
-
-ggplot(
-  overfit_results,
-  aes(
-    x = log10(cp),
-    y = .estimate,
-    color = data,
-    group = data
-  )
-) +
-  geom_line(linewidth = 1) +
-  geom_point(size = 2.5) +
-  labs(
-    title = "Decision Tree Pruning",
-    subtitle = "Training vs Test ROC AUC",
-    x = "log10(cost_complexity)",
-    y = "ROC AUC",
-    color = NULL
-  ) +
-  theme_minimal()
-```
-
-## Interpretation
-
-> The pruning results show that tree complexity affects how well the model performs on new customers. The highest test ROC AUC happened at a cost-complexity value of 0.001, making it the best balance between model complexity and prediction performance. At very small cost-complexity values, the tree became complex and performed better on the training data than on the test data, which means overfitting. Larger cost-complexity values produced simpler trees, but they also reduced predictive performance. I would choose 0.001 as the final pruning value because it had the highest test ROC AUC while still working well to new customers.
-
-## Leaf Nodes at the Best Cost-Complexity
-
-```{r}
-#| label: leaf-count
-
-best_tree_spec <- decision_tree( cost_complexity = 0.001 ) |> set_engine("rpart") |> set_mode("classification")
-
-best_tree_fit <- workflow() |> add_recipe(customer_recipe) |> add_model(best_tree_spec) |> fit(customer_train)
-
-best_tree_fit |> extract_fit_engine() |> purrr::pluck("frame") |> filter(var == "<leaf>") |> nrow()
-```
-
-## Interpretation
-
-> The final decision tree has 6 leaf nodes. A larger tree with hundreds of leaf nodes might memorize patterns that only exist in the training data instead of learning patterns for future customers. While a very complex tree could seem more accurate during training, it would probably perform worse when predicting new customers because it has overfit the data. A smaller pruned tree is easier to explain, it's more stable, and it's more likely to generalize well to future customer purchasing behavior.
-
-# 10-Fold Cross-Validation Comparison
-
-I compared three versions of the classification tree using the 10-fold cross-validation folds. The models are different in their cost-complexity values, so this comparison shows if a deeper or more strongly pruned tree improves performance.
-
-```{r}
-#| label: tree-cv-folds
+#| label: cv-folds
 
 set.seed(6540)
 
@@ -614,190 +328,864 @@ customer_folds <- vfold_cv(
 )
 ```
 
+The same 10 cross-validation folds will be used to compare the models using ROC AUC.
+
+# Model 1: Lasso Logistic Regression
+
+## Model Specification
+
+Lasso Logistic Regression is a useful starting model because the outcome has two categories. The Lasso penalty can also shrink less useful predictors toward zero, which helps simplify the model and reduce overfitting.
+
 ```{r}
-#| label: tree-cv-models
+#| label: lasso-spec
 
-deep_tree_spec <- decision_tree(
-  cost_complexity = 0.0001,
-  tree_depth = 10,
-  min_n = 20
+lasso_spec <- logistic_reg(
+  penalty = tune(),
+  mixture = 1
 ) |>
-  set_engine("rpart") |>
-  set_mode("classification")
-
-starting_tree_spec <- decision_tree(
-  cost_complexity = 0.001,
-  tree_depth = 10,
-  min_n = 20
-) |>
-  set_engine("rpart") |>
-  set_mode("classification")
-
-pruned_tree_spec <- decision_tree(
-  cost_complexity = 0.005,
-  tree_depth = 10,
-  min_n = 20
-) |>
-  set_engine("rpart") |>
+  set_engine("glmnet") |>
   set_mode("classification")
 ```
 
+## Workflow
+
 ```{r}
-#| label: tree-cross-validation
+#| label: lasso-workflow
 
-evaluate_tree <- function(model_spec, model_name) {
+lasso_workflow <- workflow() |>
+  add_recipe(customer_recipe) |>
+  add_model(lasso_spec)
+```
 
-  model_workflow <- workflow() |>
-    add_recipe(customer_recipe) |>
-    add_model(model_spec)
+## Tune the Lasso Penalty
 
-  fit_resamples(
-    model_workflow,
-    resamples = customer_folds,
-    metrics = metric_set(
-      accuracy,
-      roc_auc
-    ),
-    control = control_resamples(
-      save_pred = FALSE
-    )
-  ) |>
-    collect_metrics() |>
-    mutate(Model = model_name)
-}
+```{r}
+#| label: lasso-tuning
 
 set.seed(6540)
 
-deep_tree_cv <- evaluate_tree(
-  deep_tree_spec,
-  "Deep Tree (cp = 0.0001)"
+lasso_grid <- grid_regular(
+  penalty(
+    range = c(-4, 0),
+    trans = transform_log10()
+  ),
+  levels = 20
 )
 
-starting_tree_cv <- evaluate_tree(
-  starting_tree_spec,
-  "Starting Tree (cp = 0.001)"
-)
-
-pruned_tree_cv <- evaluate_tree(
-  pruned_tree_spec,
-  "Pruned Tree (cp = 0.005)"
-)
-
-tree_cv_results <- bind_rows(
-  deep_tree_cv,
-  starting_tree_cv,
-  pruned_tree_cv
+lasso_tune <- tune_grid(
+  lasso_workflow,
+  resamples = customer_folds,
+  grid = lasso_grid,
+  metrics = metric_set(
+    roc_auc,
+    accuracy
+  )
 )
 ```
 
-## Results
+## Tuning Results
 
 ```{r}
-#| label: tree-cv-table
+#| label: fig-lasso-tuning
+#| fig-cap: "Cross-validated performance across Lasso penalty values."
 
-tree_cv_results |>
-  select(
-    Model,
-    Metric = .metric,
-    Mean = mean,
-    Standard_Error = std_err
-  ) |>
-  mutate(
-    Mean = round(Mean, 3),
-    Standard_Error = round(Standard_Error, 4)
-  ) |>
-  arrange(Metric, desc(Mean)) |>
+autoplot(lasso_tune)
+```
+
+## Best Penalty
+
+```{r}
+#| label: lasso-best
+
+best_lasso <- select_best(
+  lasso_tune,
+  metric = "roc_auc"
+)
+
+best_lasso |>
   knitr::kable(
-    caption = "Ten-Fold Cross-Validation Comparison of Decision Trees"
+    caption = "Best Lasso Penalty Based on ROC AUC"
   )
 ```
 
-## ROC AUC
+The best penalty was selected using cross-validated ROC AUC because the final assignment compares all four models using this metric.
+
+## Final Lasso Model
 
 ```{r}
-#| label: fig-tree-cv
+#| label: lasso-final-fit
 
-tree_cv_results |>
+final_lasso_workflow <- lasso_workflow |>
+  finalize_workflow(best_lasso)
+
+final_lasso_fit <- fit(
+  final_lasso_workflow,
+  data = customer_train
+)
+```
+
+## Test-Set Evaluation
+
+```{r}
+#| label: lasso-test
+
+lasso_predictions <- augment(
+  final_lasso_fit,
+  new_data = customer_test
+)
+
+lasso_test_metrics <- lasso_predictions |>
+  metric_set(
+    accuracy,
+    roc_auc,
+    sens,
+    spec
+  )(
+    truth = high_spender,
+    estimate = .pred_class,
+    `.pred_High Spender`
+  )
+
+lasso_test_metrics |>
+  mutate(
+    .estimate = round(.estimate, 3)
+  ) |>
+  select(
+    Metric = .metric,
+    Result = .estimate
+  ) |>
+  knitr::kable(
+    caption = "Lasso Logistic Regression Test Performance"
+  )
+```
+
+## Interpretation
+
+The Lasso Logistic Regression model provides a baseline for predicting high-spending customers. Its performance will later be compared with the Decision Tree, Random Forest, and XGBoost models using the same 10-fold cross-validation folds and ROC AUC.
+
+# Model 2: Tuned Decision Tree
+
+## Model Specification
+
+Unlike the initial tree from the previous assignment, this Decision Tree will tune its hyperparameters using cross-validation. Tuning allows the model to find a better balance between capturing useful customer patterns and creating a tree that is too complex.
+
+```{r}
+#| label: tuned-tree-spec
+
+tuned_tree_spec <- decision_tree(
+  cost_complexity = tune(),
+  tree_depth = tune(),
+  min_n = tune()
+) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+```
+
+## Workflow
+
+```{r}
+#| label: tuned-tree-workflow
+
+tuned_tree_workflow <- workflow() |>
+  add_recipe(customer_recipe) |>
+  add_model(tuned_tree_spec)
+```
+
+## Tune the Decision Tree
+
+```{r}
+#| label: tuned-tree-grid
+
+set.seed(6540)
+
+tree_grid <- grid_latin_hypercube(
+  cost_complexity(),
+  tree_depth(),
+  min_n(),
+  size = 20
+)
+
+tree_tune <- tune_grid(
+  tuned_tree_workflow,
+  resamples = customer_folds,
+  grid = tree_grid,
+  metrics = metric_set(
+    roc_auc,
+    accuracy
+  )
+)
+```
+
+## Tuning Results
+
+```{r}
+#| label: fig-tree-tuning
+#| fig-cap: "Cross-validated performance across Decision Tree hyperparameter combinations."
+
+autoplot(tree_tune)
+```
+
+## Best Hyperparameters
+
+```{r}
+#| label: best-tree-parameters
+
+best_tree <- select_best(
+  tree_tune,
+  metric = "roc_auc"
+)
+
+best_tree |>
+  knitr::kable(
+    caption = "Best Decision Tree Hyperparameters Based on ROC AUC"
+  )
+```
+
+## Final Tuned Decision Tree
+
+```{r}
+#| label: final-tree-fit
+
+final_tree_workflow <- tuned_tree_workflow |>
+  finalize_workflow(best_tree)
+
+final_tree_fit <- fit(
+  final_tree_workflow,
+  data = customer_train
+)
+```
+
+## Test-Set Evaluation
+
+```{r}
+#| label: tuned-tree-test
+
+tree_predictions <- augment(
+  final_tree_fit,
+  new_data = customer_test
+)
+
+tree_test_metrics <- tree_predictions |>
+  metric_set(
+    accuracy,
+    roc_auc,
+    sens,
+    spec
+  )(
+    truth = high_spender,
+    estimate = .pred_class,
+    `.pred_High Spender`
+  )
+
+tree_test_metrics |>
+  mutate(
+    .estimate = round(.estimate, 3)
+  ) |>
+  select(
+    Metric = .metric,
+    Result = .estimate
+  ) |>
+  knitr::kable(
+    caption = "Tuned Decision Tree Test Performance"
+  )
+```
+
+## Interpretation
+
+The tuned Decision Tree provides a more flexible alternative to Lasso Logistic Regression because it can capture nonlinear relationships and interactions between customer characteristics. I will compare its cross-validated ROC AUC with the other models before deciding which method performs best.
+
+# Model 3: Random Forest
+
+## Model Specification
+
+Random Forest combines many decision trees built from different samples of the training data. It can capture nonlinear relationships and interactions while reducing some of the overfitting that can occur with a single decision tree.
+
+```{r}
+rf_spec <- rand_forest(
+  mtry = tune(),
+  min_n = tune(),
+  trees = 100
+) |>
+  set_engine(
+    "ranger",
+    importance = "permutation",
+    num.threads = 2
+  ) |>
+  set_mode("classification")
+```
+
+## Workflow
+
+```{r}
+#| label: rf-workflow
+
+rf_workflow <- workflow() |>
+  add_recipe(customer_recipe) |>
+  add_model(rf_spec)
+```
+
+## Tune the Random Forest
+
+```{r}
+#| label: rf-tuning
+
+set.seed(6540)
+
+rf_tune_data <- customer_train |>
+  slice_sample(n = 20000)
+
+rf_folds <- vfold_cv(
+  rf_tune_data,
+  v = 5,
+  strata = high_spender
+)
+
+rf_grid <- tibble(
+  mtry = c(3L, 5L, 7L),
+  min_n = c(10L, 20L, 30L)
+)
+
+rf_tune <- tune_grid(
+  rf_workflow,
+  resamples = rf_folds,
+  grid = rf_grid,
+  metrics = metric_set(
+    roc_auc,
+    accuracy
+  )
+)
+```
+
+I am using a smaller tuning grid here because Random Forest was not loading than the previous models.
+
+## Tuning Results
+
+```{r}
+#| label: fig-rf-tuning
+#| fig-cap: "Cross-validated performance across Random Forest hyperparameter combinations."
+
+autoplot(rf_tune)
+```
+
+## Best Hyperparameters
+
+```{r}
+#| label: best-rf
+
+best_rf <- select_best(
+  rf_tune,
+  metric = "roc_auc"
+)
+
+best_rf |>
+  knitr::kable(
+    caption = "Best Random Forest Hyperparameters Based on ROC AUC"
+  )
+```
+
+## Final Random Forest
+
+```{r}
+#| label: final-rf-fit
+
+final_rf_workflow <- rf_workflow |>
+  finalize_workflow(best_rf)
+
+final_rf_fit <- fit(
+  final_rf_workflow,
+  data = customer_train
+)
+```
+
+## Test-Set Evaluation
+
+```{r}
+#| label: rf-test
+
+rf_predictions <- augment(
+  final_rf_fit,
+  new_data = customer_test
+)
+
+rf_test_metrics <- rf_predictions |>
+  metric_set(
+    accuracy,
+    roc_auc,
+    sens,
+    spec
+  )(
+    truth = high_spender,
+    estimate = .pred_class,
+    `.pred_High Spender`
+  )
+
+rf_test_metrics |>
+  mutate(
+    .estimate = round(.estimate, 3)
+  ) |>
+  select(
+    Metric = .metric,
+    Result = .estimate
+  ) |>
+  knitr::kable(
+    caption = "Random Forest Test Performance"
+  )
+```
+
+## Interpretation
+
+Random Forest combines predictions from many decision trees rather than relying on one tree. This may improve performance if customer spending depends on nonlinear relationships or interactions between several customer characteristics. I will compare its cross-validated ROC AUC with the other models before selecting the final model.
+
+# Model 4: XGBoost
+
+## Model Specification
+
+```{r}
+#| label: xgb-spec
+
+xgb_spec <- boost_tree(
+  trees = 200,
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n = tune()
+) |>
+  set_engine(
+    "xgboost",
+    nthread = 2
+  ) |>
+  set_mode("classification")
+```
+
+## Workflow
+
+```{r}
+#| label: xgb-workflow
+
+xgb_workflow <- workflow() |>
+  add_recipe(customer_recipe) |>
+  add_model(xgb_spec)
+```
+
+## Tune XGBoost
+
+```{r}
+#| label: xgb-tuning
+
+set.seed(6540)
+
+xgb_tune_data <- customer_train |>
+  slice_sample(n = 20000)
+
+xgb_folds <- vfold_cv(
+  xgb_tune_data,
+  v = 5,
+  strata = high_spender
+)
+
+xgb_grid <- tibble(
+  tree_depth = c(3L, 5L, 7L),
+  learn_rate = c(0.03, 0.05, 0.10),
+  min_n = c(10L, 20L, 30L)
+)
+
+xgb_tune <- tune_grid(
+  xgb_workflow,
+  resamples = xgb_folds,
+  grid = xgb_grid,
+  metrics = metric_set(
+    roc_auc,
+    accuracy
+  )
+)
+```
+
+A smaller tuning sample and grid are used because XGBoost was not loading. The selected hyperparameters will later be evaluated using the same 10-fold cross-validation procedure as the other models.
+
+## Tuning Results
+
+```{r}
+#| label: fig-xgb-tuning
+#| fig-cap: "Cross-validated performance across XGBoost hyperparameter combinations."
+
+autoplot(xgb_tune)
+```
+
+## Best Hyperparameters
+
+```{r}
+#| label: best-xgb
+
+best_xgb <- select_best(
+  xgb_tune,
+  metric = "roc_auc"
+)
+
+best_xgb |>
+  knitr::kable(
+    caption = "Best XGBoost Hyperparameters Based on ROC AUC"
+  )
+```
+
+## Final XGBoost Model
+
+```{r}
+#| label: final-xgb-fit
+
+final_xgb_workflow <- xgb_workflow |>
+  finalize_workflow(best_xgb)
+
+final_xgb_fit <- fit(
+  final_xgb_workflow,
+  data = customer_train
+)
+```
+
+## Test-Set Evaluation
+
+```{r}
+#| label: xgb-test
+
+xgb_predictions <- augment(
+  final_xgb_fit,
+  new_data = customer_test
+)
+
+xgb_test_metrics <- xgb_predictions |>
+  metric_set(
+    accuracy,
+    roc_auc,
+    sens,
+    spec
+  )(
+    truth = high_spender,
+    estimate = .pred_class,
+    `.pred_High Spender`
+  )
+
+xgb_test_metrics |>
+  mutate(
+    .estimate = round(.estimate, 3)
+  ) |>
+  select(
+    Metric = .metric,
+    Result = .estimate
+  ) |>
+  knitr::kable(
+    caption = "XGBoost Test Performance"
+  )
+```
+
+## Interpretation
+
+XGBoost is the most flexible model tested so far because it builds trees sequentially and uses each new tree to improve previous predictions. Its performance will be compared with Lasso Logistic Regression, the tuned Decision Tree, and Random Forest using 10-fold cross-validation before selecting the final model.
+
+# Model Comparison Using 10-Fold Cross-Validation
+
+To make the comparison fair, I evaluated the finalized versions of all four models using the same 10 cross-validation folds. ROC AUC is used as the main comparison metric because it measures how well each model separates high spenders from non-high spenders across classification thresholds.
+
+## Cross-Validation
+
+```{r}
+#| label: final-model-cv
+
+set.seed(6540)
+
+lasso_cv <- fit_resamples(
+  final_lasso_workflow,
+  resamples = customer_folds,
+  metrics = metric_set(roc_auc)
+)
+
+tree_cv <- fit_resamples(
+  final_tree_workflow,
+  resamples = customer_folds,
+  metrics = metric_set(roc_auc)
+)
+
+rf_cv <- fit_resamples(
+  final_rf_workflow,
+  resamples = customer_folds,
+  metrics = metric_set(roc_auc)
+)
+
+xgb_cv <- fit_resamples(
+  final_xgb_workflow,
+  resamples = customer_folds,
+  metrics = metric_set(roc_auc)
+)
+```
+
+## Comparison Results
+
+```{r}
+#| label: model-comparison-table
+
+model_comparison <- bind_rows(
+  collect_metrics(lasso_cv) |>
+    mutate(Model = "Lasso Logistic Regression"),
+
+  collect_metrics(tree_cv) |>
+    mutate(Model = "Decision Tree"),
+
+  collect_metrics(rf_cv) |>
+    mutate(Model = "Random Forest"),
+
+  collect_metrics(xgb_cv) |>
+    mutate(Model = "XGBoost")
+) |>
   filter(.metric == "roc_auc") |>
-  ggplot(
-    aes(
-      x = reorder(Model, mean),
-      y = mean
-    )
-  ) +
+  select(
+    Model,
+    Mean_ROC_AUC = mean,
+    Standard_Error = std_err
+  ) |>
+  arrange(desc(Mean_ROC_AUC))
+
+model_comparison |>
+  mutate(
+    Mean_ROC_AUC = round(Mean_ROC_AUC, 3),
+    Standard_Error = round(Standard_Error, 4)
+  ) |>
+  knitr::kable(
+    caption = "10-Fold Cross-Validation ROC AUC Comparison"
+  )
+```
+
+## Cross-Validation ROC AUC
+
+```{r}
+#| label: fig-model-comparison
+#| fig-cap: "Mean 10-fold cross-validated ROC AUC for the four classification models."
+
+ggplot(
+  model_comparison,
+  aes(
+    x = reorder(Model, Mean_ROC_AUC),
+    y = Mean_ROC_AUC
+  )
+) +
   geom_col() +
   geom_errorbar(
     aes(
-      ymin = mean - std_err,
-      ymax = mean + std_err
+      ymin = Mean_ROC_AUC - Standard_Error,
+      ymax = Mean_ROC_AUC + Standard_Error
     ),
     width = 0.20
   ) +
   coord_flip() +
   labs(
-    title = "10-Fold Cross-Validated Tree Performance",
+    title = "10-Fold Cross-Validation Model Comparison",
     x = NULL,
     y = "Mean ROC AUC"
   ) +
   theme_minimal()
 ```
 
-## Interpretation
+## Model Comparison Interpretation
 
-The 10-fold cross-validation results showed that the three decision trees performed similarly, but there were some differences. The starting tree had the highest overall accuracy of 59.1%, and the deep tree gave the highest ROC AUC of 0.608. The more heavily pruned tree had the lowest ROC AUC, meaning that too much pruning reduced predictive performance. Although the deep tree slightly improved ROC AUC, the difference was small. I would still choose the starting tree because it achieved the best overall balance between accuracy, model complexity, and interpretability.
+The 10-fold cross-validation results showed that XGBoost achieved the highest mean ROC AUC at 0.622, followed closely by Lasso Logistic Regression at 0.620. However, the difference between the two models was only 0.002, which is smaller than XGBoost's standard error of 0.0027. Therefore, XGBoost did not outperform Lasso by more than one standard error. The Decision Tree and Random Forest performed slightly worse, with ROC AUC values of 0.613 and 0.609.
 
-# Feature Importance
+## Tree-Based Models vs. Logistic Regression
+
+I expected the tree-based models to perform better because they can capture nonlinear relationships and interactions between customer characteristics. However, the cross-validation results did not strongly support this expectation. XGBoost performed slightly better than Lasso Logistic Regression, but the Decision Tree and Random Forest both performed worse.
+
+## Final Model Selection
+
+The similar performance of XGBoost and Lasso suggests that the relationships in this dataset may not require a highly complex model to make useful predictions. However, XGBoost achieved the highest cross-validated ROC AUC and also had the highest test-set ROC AUC, so I would select XGBoost as the final model. Its advantage over Lasso is small, so I would not consider it dramatically better, but it provides the strongest overall predictive performance among the four models tested.
+
+# XGBoost Model Interpretation
+
+Because XGBoost achieved the highest mean ROC AUC in the 10-fold cross-validation comparison, I selected it as the final model for interpretation.
+
+## Variable Importance
 
 ```{r}
-#| label: fig-feature-importance
+#| label: fig-xgb-importance
+#| fig-cap: "Feature importance for the final XGBoost model."
+#| fig-width: 9
+#| fig-height: 6
 
-feature_importance <- best_tree_fit |>
-  extract_fit_engine() |>
-  purrr::pluck("variable.importance") |>
-  enframe(
-    name = "Feature",
-    value = "Importance"
-  ) |>
-  mutate(
-    Feature = recode(
-      Feature,
-      prior_total_spend = "Prior Total Spending",
-      prior_transactions = "Prior Transactions",
-      prior_average_price = "Average Prior Purchase Price",
-      unique_products = "Unique Products",
-      online_share = "Online Purchase Share",
-      days_since_prior_purchase = "Days Since Prior Purchase",
-      age = "Age"
+xgb_engine <- final_xgb_fit |>
+  extract_fit_engine()
+
+xgb_importance <- xgboost::xgb.importance(
+  model = xgb_engine
+)
+
+xgb_importance |>
+  slice_head(n = 10) |>
+  ggplot(
+    aes(
+      x = reorder(Feature, Gain),
+      y = Gain
     )
-  ) |>
-  slice_max(
-    Importance,
-    n = 10
-  )
+  ) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "XGBoost Feature Importance",
+    x = NULL,
+    y = "Gain"
+  ) +
+  theme_minimal()
+```
+
+> The variable-importance results show that prior total spending was by far the most influential feature in the XGBoost model. Online purchase share and age also contributed to the predictions, but their importance was much smaller. Fashion News subscription status and club membership had very little influence compared with previous purchasing behavior. This suggests that a customer's past spending behavior provides much more information about whether they will become a future high spender than demographic or membership characteristics alone.
+
+## Partial Dependence Plot
+
+```{r}
+#| label: fig-xgb-pdp
+#| fig-cap: "Partial dependence of predicted high-spender probability on prior total spending."
+#| fig-width: 9
+#| fig-height: 6
+
+set.seed(6540)
+
+pdp_sample <- customer_train |>
+  slice_sample(n = 3000)
+
+spend_grid <- quantile(
+  customer_train$prior_total_spend,
+  probs = seq(0.05, 0.95, length.out = 20),
+  na.rm = TRUE
+)
+
+pdp_results <- purrr::map_dfr(
+  spend_grid,
+  function(spend_value) {
+
+    new_data <- pdp_sample |>
+      mutate(
+        prior_total_spend = spend_value
+      )
+
+    predictions <- predict(
+      final_xgb_fit,
+      new_data = new_data,
+      type = "prob"
+    )
+
+    tibble(
+      prior_total_spend = spend_value,
+      predicted_probability = mean(
+        predictions$`.pred_High Spender`
+      )
+    )
+  }
+)
 
 ggplot(
-  feature_importance,
+  pdp_results,
   aes(
-    x = reorder(Feature, Importance),
-    y = Importance
+    x = prior_total_spend,
+    y = predicted_probability
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  labs(
+    title = "Partial Dependence of Prior Total Spending",
+    x = "Prior Total Spending",
+    y = "Predicted Probability of High Spender"
+  ) +
+  theme_minimal()
+```
+
+> The partial dependence plot shows that customers with higher prior total spending generally have a higher predicted probability of becoming future high spenders. The relationship is not perfectly linear, but the overall pattern increases as previous spending increases. This supports the variable-importance results and suggests that a customer's previous spending is an important indicator of future purchasing behavior.
+
+## SHAP Analysis
+
+```{r}
+#| label: fig-xgb-shap
+#| fig-cap: "Mean absolute SHAP values for the final XGBoost model."
+#| fig-width: 9
+#| fig-height: 6
+
+# Prepare the recipe using the training data
+xgb_recipe_prep <- prep(
+  customer_recipe,
+  training = customer_train
+)
+
+# Create the processed predictor matrix
+xgb_baked <- bake(
+  xgb_recipe_prep,
+  new_data = customer_test
+) |>
+  select(-high_spender, -customer_id)
+
+xgb_matrix <- as.matrix(xgb_baked)
+
+# Use a sample to keep SHAP computation fast
+set.seed(6540)
+
+shap_index <- sample(
+  seq_len(nrow(xgb_matrix)),
+  size = min(3000, nrow(xgb_matrix))
+)
+
+shap_matrix <- predict(
+  xgb_engine,
+  xgb_matrix[shap_index, , drop = FALSE],
+  predcontrib = TRUE
+)
+
+# Remove the BIAS column
+shap_values <- shap_matrix[
+  ,
+  colnames(shap_matrix) != "BIAS",
+  drop = FALSE
+]
+
+shap_importance <- tibble(
+  Feature = colnames(shap_values),
+  Mean_Absolute_SHAP = colMeans(abs(shap_values))
+) |>
+  filter(
+    Feature != "(Intercept)"
+  ) |>
+  arrange(
+    desc(Mean_Absolute_SHAP)
+  ) |>
+  slice_head(n = 10)
+
+
+ggplot(
+  shap_importance,
+  aes(
+    x = reorder(Feature, Mean_Absolute_SHAP),
+    y = Mean_Absolute_SHAP
   )
 ) +
   geom_col() +
   coord_flip() +
   labs(
-    title = "Feature Importance for the Pruned Decision Tree",
+    title = "XGBoost SHAP Feature Impact",
     x = NULL,
-    y = "Importance"
+    y = "Mean Absolute SHAP Value"
   ) +
   theme_minimal()
 ```
 
-## Interpretation
+> The SHAP results show that unknown Fashion News subscription status and prior total spending had the largest effects on individual customer predictions. Prior total spending was also the most important feature in the variable-importance chart, confirming that previous purchasing behavior plays an important role in predicting future high spenders. The strong SHAP value for unknown Fashion News status suggests that missing or unknown subscription information also affected individual predictions, although this result should be interpreted carefully because "Unknown" represents missing or unclear customer information rather than a specific subscription choice.
 
-> The feature importance chart shows that Prior Total spending was the most influential predictor in the decision tree by a lot. Prior Transactions and Unique Products were the next most important features, while variables such as Age and Days Since Prior Purchase contributed way less to the model. These results make sense because a customer's previous purchasing behavior should give much stronger information about future spending than demographic characteristics alone.
+# Client Recommendations
 
-# Appendix 
+The results suggest that H&M should focus primarily on customers' previous purchasing behavior when identifying customers who may become future high spenders. Prior total spending was the strongest feature in the variable-importance analysis, and the partial dependence plot showed that predicted high-spender probability generally increased as previous spending increased.
+
+I would recommend using prior spending behavior to help identify customers for more personalized promotions and product recommendations. H&M should also improve the completeness of Fashion News subscription information because unknown subscription status had a large effect on individual predictions in the SHAP analysis. Better customer data could make future predictions more reliable.
+
+::: callout-note
+## Main Recommendation
+
+Previous purchasing behavior appears to be more useful for predicting future high spenders than demographic characteristics alone. H&M could use this information to focus marketing efforts on customers who already show stronger purchasing activity while continuing to improve the quality of customer subscription data.
+:::
+
+# Appendix
 
 GitHub Pages
 
 GitHub Repo
+
+<https://github.com/gigibrunel/M10---Applying-to-your-AO-Bagging-Boosting>
